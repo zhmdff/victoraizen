@@ -118,7 +118,7 @@ def remove_halos(labels, bg, diameter, centers):
                 continue
             order = np.argsort(-cnts)
             a, b = int(vals[order[0]]), int(vals[order[1]])
-            if cnts[order[1]] < 0.2 * cnts.sum():
+            if cnts[order[1]] < 0.08 * cnts.sum():
                 continue
             if _is_blend(int(i), a, b, centers):
                 unknown[y0:y1, x0:x1] |= comp > 0
@@ -373,7 +373,94 @@ def _catmull_open(P):
     return [("C", P[i] + tan(i), P[i + 1] - tan(i + 1), P[i + 1]) for i in range(n - 1)]
 
 
-def _segment_pieces(Q0, Q1, pts, simplify, line_tol):
+# ------------------------------------------- least-squares Bezier curve fitting
+def _unit(v):
+    n = np.linalg.norm(v)
+    return v / n if n > 1e-12 else np.zeros_like(v)
+
+
+def _bez_eval(b, u):
+    u = u[:, None]
+    m = 1 - u
+    return m ** 3 * b[0] + 3 * m ** 2 * u * b[1] + 3 * m * u ** 2 * b[2] + u ** 3 * b[3]
+
+
+def _chord_params(d):
+    dist = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(d, axis=0), axis=1))])
+    return dist / dist[-1] if dist[-1] > 0 else np.linspace(0, 1, len(d))
+
+
+def _gen_bezier(d, u, t1, t2):
+    """Least-squares optimal handle lengths for fixed end points and end tangents."""
+    p0, p3 = d[0], d[-1]
+    b0, b1, b2, b3 = (1 - u) ** 3, 3 * u * (1 - u) ** 2, 3 * u ** 2 * (1 - u), u ** 3
+    A1, A2 = t1[None, :] * b1[:, None], t2[None, :] * b2[:, None]
+    C00, C01, C11 = (A1 * A1).sum(), (A1 * A2).sum(), (A2 * A2).sum()
+    tmp = d - (p0[None, :] * (b0 + b1)[:, None] + p3[None, :] * (b2 + b3)[:, None])
+    X0, X1 = (A1 * tmp).sum(), (A2 * tmp).sum()
+    det = C00 * C11 - C01 * C01
+    seg = np.linalg.norm(p3 - p0)
+    a1 = a2 = 0.0
+    if abs(det) > 1e-12:
+        a1, a2 = (X0 * C11 - X1 * C01) / det, (C00 * X1 - C01 * X0) / det
+    if a1 < 1e-6 * seg or a2 < 1e-6 * seg:
+        a1 = a2 = seg / 3.0
+    return np.array([p0, p0 + t1 * a1, p3 + t2 * a2, p3])
+
+
+def _reparam(b, d, u):
+    """Newton-Raphson: move each parameter to the closest point on the curve."""
+    q = _bez_eval(b, u)
+    uu = u[:, None]
+    q1 = 3 * (1 - uu) ** 2 * (b[1] - b[0]) + 6 * (1 - uu) * uu * (b[2] - b[1]) + 3 * uu ** 2 * (b[3] - b[2])
+    q2 = 6 * (1 - uu) * (b[2] - 2 * b[1] + b[0]) + 6 * uu * (b[3] - 2 * b[2] + b[1])
+    num = ((q - d) * q1).sum(1)
+    den = (q1 * q1).sum(1) + ((q - d) * q2).sum(1)
+    out = u.copy()
+    ok = np.abs(den) > 1e-9
+    out[ok] = u[ok] - num[ok] / den[ok]
+    return np.clip(out, 0.0, 1.0)
+
+
+def _fit_cubic(d, t1, t2, tol):
+    """Schneider's algorithm: the FEWEST cubic Beziers that stay within `tol`
+    pixels of the points. Where one curve is not enough it splits at the worst
+    point and keeps the tangent continuous."""
+    if len(d) == 2:
+        dist = np.linalg.norm(d[1] - d[0]) / 3.0
+        return [np.array([d[0], d[0] + t1 * dist, d[1] + t2 * dist, d[1]])]
+    u = _chord_params(d)
+    b = _gen_bezier(d, u, t1, t2)
+    err = ((_bez_eval(b, u) - d) ** 2).sum(1)
+    if err.max() < tol * tol:
+        return [b]
+    if err.max() < (4 * tol) ** 2:
+        for _ in range(10):
+            u = _reparam(b, d, u)
+            b = _gen_bezier(d, u, t1, t2)
+            err = ((_bez_eval(b, u) - d) ** 2).sum(1)
+            if err.max() < tol * tol:
+                return [b]
+    sp = int(np.clip(err.argmax(), 1, len(d) - 2))
+    tc = _unit(d[sp - 1] - d[sp + 1])
+    if not tc.any():
+        tc = _unit(d[sp - 1] - d[sp])
+    return _fit_cubic(d[:sp + 1], t1, tc, tol) + _fit_cubic(d[sp:], -tc, t2, tol)
+
+
+def fit_open(chain, tol):
+    """Fit an open point chain with Beziers -> list of ('C', c1, c2, end)."""
+    keep = np.concatenate([[True], np.linalg.norm(np.diff(chain, axis=0), axis=1) > 1e-6])
+    chain = chain[keep]
+    if len(chain) < 2:
+        return []
+    k = min(4, len(chain) - 1)
+    t1 = _unit(chain[k] - chain[0])
+    t2 = _unit(chain[-1 - k] - chain[-1])
+    return [("C", b[1], b[2], b[3]) for b in _fit_cubic(chain, t1, t2, tol)]
+
+
+def _segment_pieces(Q0, Q1, pts, simplify, line_tol, curve_tol=2.0):
     if len(pts) < 4:
         return [("L", Q1)]
     d = Q1 - Q0
@@ -385,11 +472,10 @@ def _segment_pieces(Q0, Q1, pts, simplify, line_tol):
     arc = _fit_arc(Q0, Q1, pts)
     if arc:
         return arc
-    poly = cv2.approxPolyDP(pts.astype(np.float32).reshape(-1, 1, 2), simplify, False)[:, 0, :]
-    return _catmull_open(np.vstack([Q0, poly.astype(np.float64), Q1]))
+    return fit_open(np.vstack([Q0, pts, Q1]), curve_tol)
 
 
-def trace_contour_geometric(c, smooth, simplify, win, thr, line_tol):
+def trace_contour_geometric(c, smooth, simplify, win, thr, line_tol, curve_tol=2.0):
     """Corner-aware tracing: sharp corners, exact straight edges, true circular
     arcs. Returns an SVG path string, or None if the contour has no corners."""
     pts = c[:, 0, :].astype(np.float64)
@@ -407,7 +493,7 @@ def trace_contour_geometric(c, smooth, simplify, win, thr, line_tol):
         gap = (c1 - c0) % n or n
         cnt = gap - 2 * z + 1
         seg = ps[[(c0 + z + j) % n for j in range(cnt)]] if cnt > 0 else np.zeros((0, 2))
-        for pc in _segment_pieces(Q[k], Q[(k + 1) % m], seg, simplify, line_tol):
+        for pc in _segment_pieces(Q[k], Q[(k + 1) % m], seg, simplify, line_tol, curve_tol):
             if pc[0] == "L":
                 d.append(f"L{pc[1][0]:.2f},{pc[1][1]:.2f}")
             else:
@@ -440,13 +526,35 @@ def _path_error(path, pts):
     return float((A != B).sum()) / max(perim, 1.0)
 
 
-def smooth_path(c, smooth, simplify, corner_deg):
-    pts = _smooth_closed(c[:, 0, :].astype(np.float64), smooth)
-    poly = cv2.approxPolyDP(pts.astype(np.float32).reshape(-1, 1, 2), simplify, True)
-    return _contour_to_path(poly[:, 0, :].astype(np.float64), corner_deg)
+def smooth_path(c, smooth, simplify, corner_deg, curve_tol=2.0, win=10, thr=35.0):
+    """Freeform outline -> fewest smooth Beziers within curve_tol px.
+    Splits at real corners first, then fits each stretch by least squares."""
+    ps = _smooth_closed(c[:, 0, :].astype(np.float64), smooth)
+    n = len(ps)
+    if n < 8:
+        poly = cv2.approxPolyDP(ps.astype(np.float32).reshape(-1, 1, 2), simplify, True)
+        return _contour_to_path(poly[:, 0, :].astype(np.float64), corner_deg)
+    corners = _detect_corners(ps, win, thr) if thr > 0 else []
+    pieces = []
+    if corners:
+        m = len(corners)
+        for k in range(m):
+            a, b = corners[k], corners[(k + 1) % m]
+            cnt = (b - a) % n or n
+            pieces += fit_open(ps[[(a + j) % n for j in range(cnt + 1)]], curve_tol)
+        start = ps[corners[0]]
+    else:  # smooth closed outline: one start point, tangent kept continuous across it
+        t = _unit(ps[5 % n] - ps[-5 % n])
+        pieces = [("C", b[1], b[2], b[3]) for b in _fit_cubic(np.vstack([ps, ps[:1]]), t, -t, curve_tol)]
+        start = ps[0]
+    d = [f"M{start[0]:.2f},{start[1]:.2f}"]
+    for _, a, b, e in pieces:
+        d.append(f"C{a[0]:.2f},{a[1]:.2f} {b[0]:.2f},{b[1]:.2f} {e[0]:.2f},{e[1]:.2f}")
+    d.append("Z")
+    return "".join(d)
 
 
-def best_contour_path(c, smooth, simplify, corner_deg, snap_tol, geo_opts, fit_tol):
+def best_contour_path(c, smooth, simplify, corner_deg, snap_tol, geo_opts, fit_tol, curve_tol=2.0):
     """Analyze one outline and pick the simplest model that really fits it:
     exact ellipse -> corners + straight edges + circular arcs -> smooth curve.
     Every candidate is rasterized and checked against the real outline, so a
@@ -456,21 +564,22 @@ def best_contour_path(c, smooth, simplify, corner_deg, snap_tol, geo_opts, fit_t
     if e and _path_error(e, pts) <= 3 * fit_tol:
         return e, "ellipse"
     if geo_opts:
-        g = trace_contour_geometric(c, smooth, simplify, *geo_opts)
+        g = trace_contour_geometric(c, smooth, simplify, *geo_opts, curve_tol=curve_tol)
         if g and _path_error(g, pts) <= fit_tol:
             return g, "geometric"
-    return smooth_path(c, smooth, simplify, corner_deg), "smooth"
+    win, thr = (geo_opts[0], geo_opts[1]) if geo_opts else (10, 0.0)
+    return smooth_path(c, smooth, simplify, corner_deg, curve_tol, win, thr), "smooth"
 
 
 def trace_cv(mask, min_area, smooth, simplify, corner_deg, snap_tol=0.04, geo_opts=None,
-             fit_tol=2.0, log=None, offset=(0, 0)):
+             fit_tol=2.0, log=None, offset=(0, 0), curve_tol=2.0):
     m = mask.astype(np.uint8) * 255
     contours, _ = cv2.findContours(m, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE, offset=offset)
     parts = []
     for c in contours:
         if abs(cv2.contourArea(c)) < min_area or len(c) < 5:
             continue
-        d, model = best_contour_path(c, smooth, simplify, corner_deg, snap_tol, geo_opts, fit_tol)
+        d, model = best_contour_path(c, smooth, simplify, corner_deg, snap_tol, geo_opts, fit_tol, curve_tol)
         if log is not None:
             log.append(model)
         if d:
@@ -567,13 +676,19 @@ def render_png(layers, bg_bgr, vb_w, vb_h, out_w, out_h, path):
         alpha = np.ones((out_h, out_w), np.float32)
         prem = np.tile(np.array(bg_bgr, np.float32), (out_h, out_w, 1))
 
-    for _, color_hex, d in layers:
+    for _, color_hex, d, sw in layers:
         cov = np.zeros((big_h, big_w), np.uint8)
+        stroke = np.zeros((big_h, big_w), np.uint8) if sw > 0 else None
         for poly in _parse_path(d):  # XOR = even-odd fill, so holes stay holes
             tmp = np.zeros((big_h, big_w), np.uint8)
             q = np.round(poly * [sx, sy] * 16).astype(np.int32)
             cv2.fillPoly(tmp, [q], 1, lineType=cv2.LINE_8, shift=4)
             cov ^= tmp
+            if stroke is not None:
+                cv2.polylines(stroke, [q], True, 1, thickness=max(1, int(round(sw * sx))),
+                              lineType=cv2.LINE_8, shift=4)
+        if stroke is not None:
+            cov |= stroke
         cov_f = cv2.resize(cov.astype(np.float32), (out_w, out_h), interpolation=cv2.INTER_AREA) \
             if ss > 1 else cov.astype(np.float32)
         r, g, b = (int(color_hex[i:i + 2], 16) for i in (1, 3, 5))
@@ -619,6 +734,106 @@ def build_components(labels, bg, min_area):
         lut[ids[known]] = comp_map[known]
         comp_map[missing] = lut[ids[missing]]
     return comp_map, comps
+
+
+def _compact(comp_map, comps):
+    """Re-number shapes 1..n and refresh their areas."""
+    ids = np.unique(comp_map[comp_map > 0])
+    lut = np.zeros(int(comp_map.max()) + 1, np.int32)
+    lut[ids] = np.arange(1, len(ids) + 1)
+    out = lut[comp_map]
+    areas = np.bincount(out.ravel(), minlength=len(ids) + 1)
+    new = []
+    for k, old in enumerate(ids, start=1):
+        c = dict(comps[int(old) - 1])
+        c["area"] = int(areas[k])
+        new.append(c)
+    return out, new
+
+
+def close_bg_gaps(comp_map, d):
+    """Background slivers thinner than d px that are squeezed between two shapes
+    (the pointed tail of a gap where two shapes almost touch) are not real
+    features: give them to the neighboring shapes so no hairline remains."""
+    if d < 3:
+        return comp_map
+    bgm = (comp_map == 0).astype(np.uint8)
+    ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (d, d))
+    thin = ((bgm > 0) & (cv2.morphologyEx(bgm, cv2.MORPH_OPEN, ker) == 0)).astype(np.uint8)
+    n, cc, stats, _ = cv2.connectedComponentsWithStats(thin, connectivity=8)
+    H, W = comp_map.shape
+    ring_ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    fill = np.zeros((H, W), bool)
+    for j in range(1, n):
+        x, y, w, h = (stats[j, cv2.CC_STAT_LEFT], stats[j, cv2.CC_STAT_TOP],
+                      stats[j, cv2.CC_STAT_WIDTH], stats[j, cv2.CC_STAT_HEIGHT])
+        x0, y0, x1, y1 = max(0, x - 4), max(0, y - 4), min(W, x + w + 4), min(H, y + h + 4)
+        comp = (cc[y0:y1, x0:x1] == j).astype(np.uint8)
+        ring = (cv2.dilate(comp, ring_ker) > 0) & (comp == 0)
+        ids = set(np.unique(comp_map[y0:y1, x0:x1][ring]).tolist()) - {0}
+        if len(ids) >= 2:
+            fill[y0:y1, x0:x1] |= comp > 0
+    if not fill.any():
+        return comp_map
+    src = fill | (comp_map == 0)  # seeds are the existing shape pixels
+    _, ids_ = cv2.distanceTransformWithLabels(
+        (src).astype(np.uint8), cv2.DIST_L2, 3, labelType=cv2.DIST_LABEL_PIXEL)
+    lut = np.zeros(ids_.max() + 1, np.int32)
+    known = comp_map > 0
+    lut[ids_[known]] = comp_map[known]
+    out = comp_map.copy()
+    out[fill] = lut[ids_[fill]]
+    return out
+
+
+def merge_insignificant(comp_map, comps, centers, de_thr, small_area):
+    """Small shapes whose color is almost the same as the shape they sit in are
+    shading noise / blur leftovers, not design. Merge them into that neighbor."""
+    if de_thr <= 0 or not comps:
+        return comp_map, comps
+    cnt = {}
+    for a, b in ((comp_map[:, :-1], comp_map[:, 1:]), (comp_map[:-1, :], comp_map[1:, :])):
+        d = a != b
+        if not d.any():
+            continue
+        u, c = np.unique(np.stack([a[d], b[d]], 1), axis=0, return_counts=True)
+        for (x, y), k in zip(u, c):
+            cnt.setdefault(int(x), {})
+            cnt[int(x)][int(y)] = cnt[int(x)].get(int(y), 0) + int(k)
+            cnt.setdefault(int(y), {})
+            cnt[int(y)][int(x)] = cnt[int(y)].get(int(x), 0) + int(k)
+    target = {}
+    for cid in sorted(range(1, len(comps) + 1), key=lambda k: comps[k - 1]["area"]):
+        if comps[cid - 1]["area"] >= small_area:
+            continue
+        best, best_n = None, 0
+        for n, k in cnt.get(cid, {}).items():
+            if n <= 0 or comps[n - 1]["area"] <= comps[cid - 1]["area"]:
+                continue
+            de = np.linalg.norm(centers[comps[cid - 1]["color"]] - centers[comps[n - 1]["color"]])
+            if de < de_thr and k > best_n:
+                best, best_n = n, k
+        if best is not None:
+            target[cid] = best
+    if not target:
+        return comp_map, comps
+    lut = np.arange(len(comps) + 1, dtype=np.int32)
+    for cid, t in target.items():
+        while t in target:
+            t = target[t]
+        lut[cid] = t
+    return _compact(lut[comp_map], comps)
+
+
+def raster_cover(d, crop):
+    """Rasterize a path (even-odd) inside crop=(x0,y0,x1,y1) -> bool mask."""
+    x0, y0, x1, y1 = crop
+    acc = np.zeros((y1 - y0, x1 - x0), np.uint8)
+    for poly in _parse_path(d):
+        tmp = np.zeros_like(acc)
+        cv2.fillPoly(tmp, [np.round((poly - [x0, y0]) * 16).astype(np.int32)], 1, shift=4)
+        acc ^= tmp
+    return acc > 0
 
 
 def neighbor_sets(comp_map):
@@ -679,10 +894,10 @@ def main():
     ap.add_argument("input")
     ap.add_argument("output")
     ap.add_argument("--colors", type=int, default=3, help="max colors incl. background (2-3)")
-    ap.add_argument("--scale", type=float, default=3.0, help="upscale factor before tracing")
+    ap.add_argument("--scale", type=float, default=4.0, help="upscale factor before tracing")
     ap.add_argument("--blur", type=float, default=1.5, help="edge smoothing sigma (px after upscale)")
     ap.add_argument("--halo", type=float, default=3.0, help="remove blur-ring artifacts thinner than this (px in ORIGINAL image); 0 = off")
-    ap.add_argument("--min-area", type=int, default=40, help="drop specks smaller than this (px after upscale)")
+    ap.add_argument("--min-area", type=int, default=100, help="drop specks smaller than this (px after upscale)")
     ap.add_argument("--smooth", type=float, default=2.0, help="contour smoothing sigma (cv tracer)")
     ap.add_argument("--simplify", type=float, default=1.2, help="polygon simplify tolerance (cv tracer)")
     ap.add_argument("--corner", type=float, default=55.0, help="angle (deg) above which a vertex stays a sharp corner")
@@ -696,7 +911,13 @@ def main():
     ap.add_argument("--corner-win", type=int, default=10, help="corner detection window (px after upscale); raise for very blurry inputs")
     ap.add_argument("--line-tol", type=float, default=1.5, help="max wobble (px) for an edge to be snapped to a straight line")
     ap.add_argument("--fit-tol", type=float, default=2.0, help="max average error (px after upscale) before a geometric guess is rejected")
-    ap.add_argument("--overlap", type=int, default=4, help="how far (px) lower layers extend under upper ones to avoid gaps")
+    ap.add_argument("--close-gaps", type=int, default=15, help="close background slivers thinner than this (px after upscale) squeezed between two shapes; 0 = off")
+    ap.add_argument("--merge-de", type=float, default=28.0, help="merge small shapes whose color is within this distance of the shape around them; 0 = off")
+    ap.add_argument("--merge-area", type=int, default=3000, help="shapes smaller than this (px after upscale) are candidates for --merge-de")
+    ap.add_argument("--no-repair", dest="repair", action="store_false", help="skip the final check that patches holes between touching shapes")
+    ap.add_argument("--seam", type=float, default=-1.0, help="outline width (viewBox px) in a shape's own color that keeps neighbors overlapping; -1 = automatic, 0 = off")
+    ap.add_argument("--curve-tol", type=float, default=4.0, help="max distance (px after upscale) a fitted curve may stray from the outline; higher = smoother curves with fewer nodes")
+    ap.add_argument("--overlap", type=int, default=5, help="how far (px) lower layers extend under upper ones to avoid gaps")
     ap.add_argument("--removebg", action="store_true", help="remove the background (transparent SVG); --colors then counts logo colors only")
     ap.add_argument("--transparent", action="store_true", help="don't draw the background color")
     ap.add_argument("--debug", action="store_true", help="save label map + per-layer masks as PNGs")
@@ -725,6 +946,10 @@ def main():
 
     # 1. individual shapes
     comp_map, comps = build_components(labels, bg, args.min_area)
+    if args.close_gaps > 0:
+        comp_map = close_bg_gaps(comp_map, args.close_gaps)
+    comp_map, comps = _compact(comp_map, comps)
+    comp_map, comps = merge_insignificant(comp_map, comps, centers, args.merge_de, args.merge_area)
     from scipy import ndimage
     boxes = ndimage.find_objects(comp_map)
     nb = neighbor_sets(comp_map)
@@ -748,7 +973,7 @@ def main():
             continue
         c = max(cs, key=cv2.contourArea)
         _, model = best_contour_path(c, args.smooth, args.simplify, args.corner,
-                                     args.snap_tol, geo_opts, args.fit_tol)
+                                     args.snap_tol, geo_opts, args.fit_tol, args.curve_tol)
         ranks[cid], models[cid] = MODEL_RANK[model], model
 
     # 3. stacking order from the shapes themselves
@@ -771,21 +996,95 @@ def main():
             d = trace_potrace(full, args.min_area, 1.0)
         else:
             d = trace_cv(union, args.min_area, args.smooth, args.simplify, args.corner,
-                         args.snap_tol, geo_opts, args.fit_tol, model_log, offset=(x0, y0))
+                         args.snap_tol, geo_opts, args.fit_tol, model_log, offset=(x0, y0), curve_tol=args.curve_tol)
         if args.debug:
             print(f"z={z[cid]:2d} shape#{cid} {hex_color(palette[comps[cid-1]['color']])} "
                   f"area={comps[cid-1]['area']} own-model={models[cid]} traced={model_log}")
         if d:
-            traced.append((comps[cid - 1]["area"], hex_color(palette[comps[cid - 1]["color"]]), d))
-    layers = traced
+            traced.append((cid, comps[cid - 1]["area"], hex_color(palette[comps[cid - 1]["color"]]), d,
+                           bool(tops)))
+
+    # 5. repair: smoothing/snapping can leave holes where shapes should meet
+    #    (e.g. a long transparent sliver between two touching shapes). Find
+    #    foreground that ended up uncovered and patch it with its own shape.
+    extra = {}
+    if args.repair and args.tracer == "cv":
+        pk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        fg_dist = cv2.distanceTransform((comp_map > 0).astype(np.uint8), cv2.DIST_L2, 3)
+        for _ in range(2):
+            covered = np.zeros((H, W), bool)
+            for cid, _a, _c, d, _t in traced:
+                x0, y0, x1, y1 = crop_of(cid)
+                covered[y0:y1, x0:x1] |= raster_cover(d, (x0, y0, x1, y1))
+            for cid, ds in extra.items():
+                x0, y0, x1, y1 = crop_of(cid)
+                for d in ds:
+                    covered[y0:y1, x0:x1] |= raster_cover(d, (x0, y0, x1, y1))
+            U = ((comp_map > 0) & ~covered).astype(np.uint8)
+            # only holes deep inside the artwork count; the rim along the
+            # outer boundary is just smoothing and must stay smooth
+            R = (U > 0) & (fg_dist > 2.5)
+            R = cv2.morphologyEx(R.astype(np.uint8), cv2.MORPH_OPEN,
+                                 cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+            if int(R.sum()) < 12:
+                break
+            Rd = cv2.dilate(R, pk) > 0
+            for cid in range(1, len(comps) + 1):
+                x0, y0, x1, y1 = crop_of(cid)
+                own = (Rd & (comp_map == cid))[y0:y1, x0:x1]
+                if int(own.sum()) < 12:
+                    continue
+                dpatch = trace_cv(own, 10, args.smooth, args.simplify, args.corner, 0, None,
+                                  args.fit_tol, None, offset=(x0, y0), curve_tol=min(args.curve_tol, 2.0))
+                if dpatch:
+                    extra.setdefault(cid, []).append(dpatch)
+                    if args.debug:
+                        print(f"repaired gap next to shape#{cid} ({int(own.sum())} px)")
+    # 6. same idea for the finished artwork: slivers that smoothing opened up
+    #    between touching shapes are closed (the pocket tail between two shapes)
+    if args.repair and args.tracer == "cv" and args.close_gaps > 0:
+        cov_id = np.zeros((H, W), np.int32)
+        for cid, _a, _c, d, _t in traced:  # traced is in stacking order
+            x0, y0, x1, y1 = crop_of(cid)
+            m = raster_cover(d, (x0, y0, x1, y1))
+            for dp in extra.get(cid, []):
+                m |= raster_cover(dp, (x0, y0, x1, y1))
+            cov_id[y0:y1, x0:x1][m] = cid
+        filled = close_bg_gaps(cov_id, args.close_gaps)
+        newpix = (cov_id == 0) & (filled > 0)
+        for cid in range(1, len(comps) + 1):
+            x0, y0, x1, y1 = crop_of(cid)
+            own = (newpix & (filled == cid))[y0:y1, x0:x1]
+            if int(own.sum()) < 12:
+                continue
+            own = cv2.dilate(own.astype(np.uint8),
+                             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 0
+            dpatch = trace_cv(own, 10, args.smooth, args.simplify, args.corner, 0, None,
+                              args.fit_tol, None, offset=(x0, y0), curve_tol=min(args.curve_tol, 2.0))
+            if dpatch:
+                extra.setdefault(cid, []).append(dpatch)
+                if args.debug:
+                    print(f"closed sliver next to shape#{cid} ({int(own.sum())} px)")
+
+    # 7. seams: every shape that has another shape on top of it gets a thin outline
+    #    in its own color. It is applied AFTER smoothing, so it keeps shapes
+    #    overlapping even when strong smoothing eats the geometric overlap, and it
+    #    removes the faint anti-aliasing seam between neighbors.
+    seam = args.seam if args.seam >= 0 else max(3.0, 0.9 * args.smooth)
+    layers = []
+    for cid, area, col, d, has_top in traced:
+        layers.append((area, col, d, seam if has_top else 0.0))
+        for dp in extra.get(cid, []):
+            layers.append((area, col, dp, seam))
 
     svg = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{ow}" height="{oh}">'
     ]
     if not transparent:
         svg.append(f'<rect width="{w}" height="{h}" fill="{hex_color(palette[bg])}"/>')
-    for _, color, d in layers:
-        svg.append(f'<path d="{d}" fill="{color}" fill-rule="evenodd"/>')
+    for _, color, d, sw in layers:
+        stroke = f' stroke="{color}" stroke-width="{sw:.2f}" stroke-linejoin="round"' if sw > 0 else ""
+        svg.append(f'<path d="{d}" fill="{color}" fill-rule="evenodd"{stroke}/>')
     svg.append("</svg>")
 
     with open(args.output, "w") as f:
@@ -801,7 +1100,7 @@ def main():
         render_png(layers, None if transparent else palette[bg], w, h, out_w, out_h, args.png)
         print(f"Wrote {args.png} ({out_w}x{out_h}{', transparent' if transparent else ''})")
 
-    used = [hex_color(palette[bg])] + [c for _, c, _ in layers]
+    used = [hex_color(palette[bg])] + [l[1] for l in layers]
     print(f"Wrote {args.output} | colors: {', '.join(used)} | layers drawn: {len(layers)}")
 
 
