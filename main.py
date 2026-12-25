@@ -6,11 +6,12 @@ Install:
     pip install opencv-python numpy scikit-learn
 
 Usage:
-    python vectorize_logo.py input.png output.svg
-    python vectorize_logo.py input.jpg out.svg --colors 3 --scale 3 --blur 1.5
-    python vectorize_logo.py input.png out.svg --removebg   # transparent background
-    python vectorize_logo.py input.png out.svg --png out.png --png-width 2000
-    python vectorize_logo.py input.png out.svg --debug      # also saves debug PNGs
+    python main.py                          # step by step: pick from inputs/, format, settings
+    python main.py input.png output.svg
+    python main.py input.jpg out.svg --colors 3 --scale 3 --blur 1.5
+    python main.py input.png out.svg --removebg   # transparent background
+    python main.py input.png out.svg --png out.png --png-width 2000
+    python main.py input.png out.svg --debug      # also saves debug PNGs
 
 Tracer: built-in OpenCV tracer by default (no extra dependency).
 Optional: pip install potracer, then add --tracer potrace
@@ -18,10 +19,13 @@ Optional: pip install potracer, then add --tracer potrace
 import argparse
 import os
 import re
+import sys
 
 import cv2
 import numpy as np
 from sklearn.cluster import KMeans
+
+from victoraizen.menu import OUTPUT_DIR, choose_format, choose_inputs, choose_settings, resolve_output
 
 
 # ----------------------------------------------------------------- loading
@@ -889,11 +893,11 @@ def stacking_order(comps, nb, ranks):
     return z
 
 
-def main():
+def build_parser():
     ap = argparse.ArgumentParser()
     ap.add_argument("input")
     ap.add_argument("output")
-    ap.add_argument("--colors", type=int, default=3, help="max colors incl. background (2-3)")
+    ap.add_argument("--colors", type=int, default=3, help="max colors incl. background; raise it if similar shades merge into one")
     ap.add_argument("--scale", type=float, default=4.0, help="upscale factor before tracing")
     ap.add_argument("--blur", type=float, default=1.5, help="edge smoothing sigma (px after upscale)")
     ap.add_argument("--halo", type=float, default=3.0, help="remove blur-ring artifacts thinner than this (px in ORIGINAL image); 0 = off")
@@ -901,7 +905,7 @@ def main():
     ap.add_argument("--smooth", type=float, default=2.0, help="contour smoothing sigma (cv tracer)")
     ap.add_argument("--simplify", type=float, default=1.2, help="polygon simplify tolerance (cv tracer)")
     ap.add_argument("--corner", type=float, default=55.0, help="angle (deg) above which a vertex stays a sharp corner")
-    ap.add_argument("--tracer", choices=["cv", "potrace"], default="cv")
+    ap.add_argument("--tracer", choices=["cv", "potrace"], default="cv", help="potrace needs: pip install potracer")
     ap.add_argument("--label-smooth", type=float, default=2.0, help="smooth color boundaries (sigma px after upscale); 0 = off")
     ap.add_argument("--snap-tol", type=float, default=0.04, help="snap near-circles/ellipses to perfect ones; max allowed deviation (0 = off, 0.08 = more aggressive)")
     ap.add_argument("--png", default=None, help="also export a PNG to this path")
@@ -914,15 +918,17 @@ def main():
     ap.add_argument("--close-gaps", type=int, default=15, help="close background slivers thinner than this (px after upscale) squeezed between two shapes; 0 = off")
     ap.add_argument("--merge-de", type=float, default=28.0, help="merge small shapes whose color is within this distance of the shape around them; 0 = off")
     ap.add_argument("--merge-area", type=int, default=3000, help="shapes smaller than this (px after upscale) are candidates for --merge-de")
-    ap.add_argument("--no-repair", dest="repair", action="store_false", help="skip the final check that patches holes between touching shapes")
+    ap.add_argument("--no-repair", dest="repair", action="store_false", help="final check that patches holes between touching shapes; --no-repair skips it")
     ap.add_argument("--seam", type=float, default=-1.0, help="outline width (viewBox px) in a shape's own color that keeps neighbors overlapping; -1 = automatic, 0 = off")
     ap.add_argument("--curve-tol", type=float, default=4.0, help="max distance (px after upscale) a fitted curve may stray from the outline; higher = smoother curves with fewer nodes")
     ap.add_argument("--overlap", type=int, default=5, help="how far (px) lower layers extend under upper ones to avoid gaps")
     ap.add_argument("--removebg", action="store_true", help="remove the background (transparent SVG); --colors then counts logo colors only")
     ap.add_argument("--transparent", action="store_true", help="don't draw the background color")
     ap.add_argument("--debug", action="store_true", help="save label map + per-layer masks as PNGs")
-    args = ap.parse_args()
+    return ap
 
+
+def run(args):
     img = load_image(args.input)
     oh, ow = img.shape[:2]
 
@@ -938,7 +944,7 @@ def main():
     labels = smooth_labels(labels, len(palette), args.label_smooth)
     transparent = args.transparent or args.removebg
 
-    base = os.path.splitext(args.output)[0]
+    base = os.path.splitext(args.output or args.png)[0]
     if args.debug:
         cv2.imwrite(base + "_debug_labels.png", palette.astype(np.uint8)[labels])
 
@@ -1087,8 +1093,9 @@ def main():
         svg.append(f'<path d="{d}" fill="{color}" fill-rule="evenodd"{stroke}/>')
     svg.append("</svg>")
 
-    with open(args.output, "w") as f:
-        f.write("\n".join(svg))
+    if args.output:
+        with open(args.output, "w") as f:
+            f.write("\n".join(svg))
 
     if args.png:
         if args.png_width:
@@ -1101,7 +1108,41 @@ def main():
         print(f"Wrote {args.png} ({out_w}x{out_h}{', transparent' if transparent else ''})")
 
     used = [hex_color(palette[bg])] + [l[1] for l in layers]
-    print(f"Wrote {args.output} | colors: {', '.join(used)} | layers drawn: {len(layers)}")
+    if args.output:
+        print(f"Wrote {args.output}")
+    print(f"colors: {', '.join(used)} | layers drawn: {len(layers)}")
+
+
+def interactive():
+    inputs = choose_inputs()
+    fmt = choose_format()
+    ap = build_parser()
+    args = ap.parse_args(["", ""])  # all defaults; the paths are filled in per file below
+    choose_settings(ap, args, skip=("png",) if fmt != "svg" else ("png", "png_width", "png_height"))
+
+    OUTPUT_DIR.mkdir(exist_ok=True)
+    used, failed = set(), 0
+    for inp in inputs:
+        base, _ = resolve_output(None, inp, used)
+        args.input = str(inp)
+        args.output = f"{base}.svg" if fmt != "png" else None
+        args.png = f"{base}.png" if fmt != "svg" else None
+        print(f"\n{inp.name} ...")
+        try:
+            run(args)
+        except (Exception, SystemExit) as e:  # keep going with the other files
+            failed += 1
+            print(f"  FAILED: {e}")
+    print(f"\nDone: {len(inputs) - failed} ok, {failed} failed. Output folder: {OUTPUT_DIR}")
+    if failed:
+        sys.exit(1)
+
+
+def main():
+    if len(sys.argv) == 1:
+        interactive()
+    else:
+        run(build_parser().parse_args())
 
 
 if __name__ == "__main__":
